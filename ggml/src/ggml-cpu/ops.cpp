@@ -8951,65 +8951,128 @@ static inline float fa_grp_hsum(GGML_F32_VEC v) {
 #endif
 }
 
-// out[r] = dot(q, k + r*ldk) for r = 0..3
-static inline void fa_grp_dot4(int64_t D, const float * q, const float * k, int64_t ldk, float * out) {
+#ifndef FA_GRP_PF_TILES
+#define FA_GRP_PF_TILES 1
+#endif
+
+// F16 -> F32 load of one vector (GGML_F32_EPR elements), converted in registers
+#if defined(__AVX512F__)
+#define FA_GRP_LOAD_F16(p) GGML_F32Cx16_LOAD(p)
+#elif defined(__AVX__)
+#define FA_GRP_LOAD_F16(p) GGML_F32Cx8_LOAD(p)
+#else
+#define FA_GRP_LOAD_F16(p) vcvt_f32_f16(vld1_f16((const __fp16 *) (p)))
+#endif
+
+// Compute two key rows at a time across the query group.
+template <int NB>
+static void fa_grp_qk_f16(int64_t D, int64_t tn, const ggml_fp16_t * const * Kt, const float * const * qp, float * S, int64_t lds) {
     const int64_t np = D & ~(int64_t) (GGML_F32_EPR - 1);
 
-    GGML_F32_VEC a0 = GGML_F32_VEC_ZERO;
-    GGML_F32_VEC a1 = GGML_F32_VEC_ZERO;
-    GGML_F32_VEC a2 = GGML_F32_VEC_ZERO;
-    GGML_F32_VEC a3 = GGML_F32_VEC_ZERO;
-
-    for (int64_t d = 0; d < np; d += GGML_F32_EPR) {
-        const GGML_F32_VEC qv = GGML_F32_VEC_LOAD(q + d);
-        a0 = GGML_F32_VEC_FMA(a0, GGML_F32_VEC_LOAD(k + 0*ldk + d), qv);
-        a1 = GGML_F32_VEC_FMA(a1, GGML_F32_VEC_LOAD(k + 1*ldk + d), qv);
-        a2 = GGML_F32_VEC_FMA(a2, GGML_F32_VEC_LOAD(k + 2*ldk + d), qv);
-        a3 = GGML_F32_VEC_FMA(a3, GGML_F32_VEC_LOAD(k + 3*ldk + d), qv);
+    int64_t i = 0;
+    for (; i + 2 <= tn; i += 2) {
+        GGML_F32_VEC a0[NB];
+        GGML_F32_VEC a1[NB];
+        for (int b = 0; b < NB; ++b) {
+            a0[b] = GGML_F32_VEC_ZERO;
+            a1[b] = GGML_F32_VEC_ZERO;
+        }
+        for (int64_t d = 0; d < np; d += GGML_F32_EPR) {
+            const GGML_F32_VEC k0 = FA_GRP_LOAD_F16(Kt[i + 0] + d);
+            const GGML_F32_VEC k1 = FA_GRP_LOAD_F16(Kt[i + 1] + d);
+            for (int b = 0; b < NB; ++b) {
+                const GGML_F32_VEC qv = GGML_F32_VEC_LOAD(qp[b] + d);
+                a0[b] = GGML_F32_VEC_FMA(a0[b], k0, qv);
+                a1[b] = GGML_F32_VEC_FMA(a1[b], k1, qv);
+            }
+        }
+        for (int b = 0; b < NB; ++b) {
+            float s0 = fa_grp_hsum(a0[b]);
+            float s1 = fa_grp_hsum(a1[b]);
+            for (int64_t d = np; d < D; ++d) {
+                s0 += qp[b][d]*GGML_CPU_FP16_TO_FP32(Kt[i + 0][d]);
+                s1 += qp[b][d]*GGML_CPU_FP16_TO_FP32(Kt[i + 1][d]);
+            }
+            S[b*lds + i + 0] = s0;
+            S[b*lds + i + 1] = s1;
+        }
     }
-
-    out[0] = fa_grp_hsum(a0);
-    out[1] = fa_grp_hsum(a1);
-    out[2] = fa_grp_hsum(a2);
-    out[3] = fa_grp_hsum(a3);
-
-    for (int64_t d = np; d < D; ++d) {
-        for (int r = 0; r < 4; ++r) {
-            out[r] += q[d]*k[r*ldk + d];
+    for (; i < tn; ++i) {
+        GGML_F32_VEC a0[NB];
+        for (int b = 0; b < NB; ++b) {
+            a0[b] = GGML_F32_VEC_ZERO;
+        }
+        for (int64_t d = 0; d < np; d += GGML_F32_EPR) {
+            const GGML_F32_VEC k0 = FA_GRP_LOAD_F16(Kt[i] + d);
+            for (int b = 0; b < NB; ++b) {
+                a0[b] = GGML_F32_VEC_FMA(a0[b], k0, GGML_F32_VEC_LOAD(qp[b] + d));
+            }
+        }
+        for (int b = 0; b < NB; ++b) {
+            float s0 = fa_grp_hsum(a0[b]);
+            for (int64_t d = np; d < D; ++d) {
+                s0 += qp[b][d]*GGML_CPU_FP16_TO_FP32(Kt[i][d]);
+            }
+            S[b*lds + i] = s0;
         }
     }
 }
 
-// acc[b] += sum_i P[b][i]*V[i] for NB heads: accumulators stay in registers, each V row is loaded once
+// Reuse each attention weight across two value vectors.
 template <int NB>
-static void fa_grp_pv(int64_t DV, int64_t tn, const float * V, const float * P, int64_t ldp, float * acc, const uint8_t * live) {
-    const int64_t np = DV & ~(int64_t) (GGML_F32_EPR - 1);
+static void fa_grp_pv_f16(int64_t DV, int64_t tn, const ggml_fp16_t * const * Vt, const float * P, int64_t ldp, float * acc, const uint8_t * live) {
+    const int64_t np  = DV & ~(int64_t) (GGML_F32_EPR - 1);
+    const int64_t np2 = DV & ~(int64_t) (2*GGML_F32_EPR - 1);
 
-    for (int64_t d = 0; d < np; d += GGML_F32_EPR) {
-        GGML_F32_VEC a[NB];
+    int64_t d = 0;
+    for (; d < np2; d += 2*GGML_F32_EPR) {
+        GGML_F32_VEC a0[NB];
+        GGML_F32_VEC a1[NB];
         for (int b = 0; b < NB; ++b) {
-            a[b] = GGML_F32_VEC_LOAD(acc + b*DV + d);
+            a0[b] = GGML_F32_VEC_LOAD(acc + b*DV + d);
+            a1[b] = GGML_F32_VEC_LOAD(acc + b*DV + d + GGML_F32_EPR);
         }
         for (int64_t i = 0; i < tn; ++i) {
             if (!live[i]) {
                 continue;
             }
-            const GGML_F32_VEC vv = GGML_F32_VEC_LOAD(V + i*DV + d);
+            const GGML_F32_VEC v0 = FA_GRP_LOAD_F16(Vt[i] + d);
+            const GGML_F32_VEC v1 = FA_GRP_LOAD_F16(Vt[i] + d + GGML_F32_EPR);
             for (int b = 0; b < NB; ++b) {
-                a[b] = GGML_F32_VEC_FMA(a[b], vv, GGML_F32_VEC_SET1(P[b*ldp + i]));
+                const GGML_F32_VEC pv = GGML_F32_VEC_SET1(P[b*ldp + i]);
+                a0[b] = GGML_F32_VEC_FMA(a0[b], v0, pv);
+                a1[b] = GGML_F32_VEC_FMA(a1[b], v1, pv);
             }
         }
         for (int b = 0; b < NB; ++b) {
-            GGML_F32_VEC_STORE(acc + b*DV + d, a[b]);
+            GGML_F32_VEC_STORE(acc + b*DV + d, a0[b]);
+            GGML_F32_VEC_STORE(acc + b*DV + d + GGML_F32_EPR, a1[b]);
         }
     }
-
-    for (int64_t d = np; d < DV; ++d) {
+    for (; d < np; d += GGML_F32_EPR) {
+        GGML_F32_VEC a0[NB];
+        for (int b = 0; b < NB; ++b) {
+            a0[b] = GGML_F32_VEC_LOAD(acc + b*DV + d);
+        }
+        for (int64_t i = 0; i < tn; ++i) {
+            if (!live[i]) {
+                continue;
+            }
+            const GGML_F32_VEC v0 = FA_GRP_LOAD_F16(Vt[i] + d);
+            for (int b = 0; b < NB; ++b) {
+                a0[b] = GGML_F32_VEC_FMA(a0[b], v0, GGML_F32_VEC_SET1(P[b*ldp + i]));
+            }
+        }
+        for (int b = 0; b < NB; ++b) {
+            GGML_F32_VEC_STORE(acc + b*DV + d, a0[b]);
+        }
+    }
+    for (; d < DV; ++d) {
         for (int b = 0; b < NB; ++b) {
             float s = acc[b*DV + d];
             for (int64_t i = 0; i < tn; ++i) {
                 if (live[i]) {
-                    s += P[b*ldp + i]*V[i*DV + d];
+                    s += P[b*ldp + i]*GGML_CPU_FP16_TO_FP32(Vt[i][d]);
                 }
             }
             acc[b*DV + d] = s;
@@ -9017,22 +9080,20 @@ static void fa_grp_pv(int64_t DV, int64_t tn, const float * V, const float * P, 
     }
 }
 
-static void fa_grp_pv_dispatch(int nb, int64_t DV, int64_t tn, const float * V, const float * P, int64_t ldp, float * acc, const uint8_t * live) {
-    switch (nb) {
-        case 1:  fa_grp_pv<1>(DV, tn, V, P, ldp, acc, live); break;
-        case 2:  fa_grp_pv<2>(DV, tn, V, P, ldp, acc, live); break;
-        case 3:  fa_grp_pv<3>(DV, tn, V, P, ldp, acc, live); break;
-        case 4:  fa_grp_pv<4>(DV, tn, V, P, ldp, acc, live); break;
-        case 5:  fa_grp_pv<5>(DV, tn, V, P, ldp, acc, live); break;
-        case 6:  fa_grp_pv<6>(DV, tn, V, P, ldp, acc, live); break;
-        case 7:  fa_grp_pv<7>(DV, tn, V, P, ldp, acc, live); break;
-        default: fa_grp_pv<8>(DV, tn, V, P, ldp, acc, live); break;
+#define FA_GRP_DISPATCH(fn, nb, ...) \
+    switch (nb) { \
+        case 1:  fn<1>(__VA_ARGS__); break; \
+        case 2:  fn<2>(__VA_ARGS__); break; \
+        case 3:  fn<3>(__VA_ARGS__); break; \
+        case 4:  fn<4>(__VA_ARGS__); break; \
+        case 5:  fn<5>(__VA_ARGS__); break; \
+        case 6:  fn<6>(__VA_ARGS__); break; \
+        case 7:  fn<7>(__VA_ARGS__); break; \
+        default: fn<8>(__VA_ARGS__); break; \
     }
-}
 #endif
 
-// Convert each F16 tile once per KV head and reuse it across the query group.
-// Write the same per-row partials as one_chunk for the split-KV reduction.
+// Share each converted vector across up to eight query heads per pass.
 static void ggml_compute_forward_flash_attn_ext_f16_group_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9097,29 +9158,56 @@ static void ggml_compute_forward_flash_attn_ext_f16_group_chunk(
             for (int64_t t0 = ic_start; t0 < ic_end; t0 += T) {
                 const int64_t tn = std::min(T, ic_end - t0);
 
+#ifdef GGML_FA_GRP_SIMD
+                const ggml_fp16_t * Kt[T];
+                const ggml_fp16_t * Vt[T];
                 for (int64_t i = 0; i < tn; ++i) {
-                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) ((const char *) k->data + (t0 + i)*nbk1 + ik2*nbk2 + ik3*nbk3), Kf + i*DK, DK);
-                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) ((const char *) v->data + (t0 + i)*nbv1 + iv2*nbv2 + iv3*nbv3), Vf + i*DV, DV);
+                    Kt[i] = (const ggml_fp16_t *) ((const char *) k->data + (t0 + i)*nbk1 + ik2*nbk2 + ik3*nbk3);
+                    Vt[i] = (const ggml_fp16_t *) ((const char *) v->data + (t0 + i)*nbv1 + iv2*nbv2 + iv3*nbv3);
                 }
 
-#ifdef GGML_FA_GRP_SIMD
+#if defined(__GNUC__) || defined(__clang__)
+                // Prefetch the next tile within this worker range.
+                if (FA_GRP_PF_TILES > 0 && t0 + FA_GRP_PF_TILES*T < ic_end) {
+                    const int64_t tp = t0 + FA_GRP_PF_TILES*T;
+                    const int64_t np = std::min(T, ic_end - tp);
+                    for (int64_t i = 0; i < np; ++i) {
+                        const char * kr = (const char *) k->data + (tp + i)*nbk1 + ik2*nbk2 + ik3*nbk3;
+                        const char * vr = (const char *) v->data + (tp + i)*nbv1 + iv2*nbv2 + iv3*nbv3;
+                        for (int64_t o = 0; o < DK*(int64_t) sizeof(ggml_fp16_t); o += 64) {
+                            __builtin_prefetch(kr + o, 0, 3);
+                        }
+                        for (int64_t o = 0; o < DV*(int64_t) sizeof(ggml_fp16_t); o += 64) {
+                            __builtin_prefetch(vr + o, 0, 3);
+                        }
+                    }
+                }
+
+#endif
+                for (int64_t j0 = 0; j0 < gn; j0 += 8) {
+                    const int nb = (int) std::min<int64_t>(8, gn - j0);
+                    FA_GRP_DISPATCH(fa_grp_qk_f16, nb, DK, tn, Kt, qp + j0, Sc + j0*T, T);
+                }
+
+                // Reuse mask data for adjacent heads with the same mask row.
+                float   mv[T];
                 uint8_t live[T] = {0};
+                const ggml_fp16_t * mlast = nullptr;
+                bool any_live = false;
 
                 for (int64_t j = 0; j < gn; ++j) {
                     float * sc = Sc + j*T;
 
-                    int64_t i = 0;
-                    for (; i + 4 <= tn; i += 4) {
-                        fa_grp_dot4(DK, qp[j], Kf + i*DK, DK, sc + i);
-                    }
-                    for (; i < tn; ++i) {
-                        ggml_vec_dot_f32(DK, sc + i, 0, Kf + i*DK, 0, qp[j], 0, 1);
+                    if (mp[j] != mlast || j == 0) {
+                        mlast = mp[j];
+                        for (int64_t i = 0; i < tn; ++i) {
+                            mv[i] = mp[j] ? GGML_CPU_FP16_TO_FP32(mp[j][t0 + i]) : 0.0f;
+                        }
                     }
 
                     float mx = -INFINITY;
-                    for (i = 0; i < tn; ++i) {
-                        const float mv = mp[j] ? GGML_CPU_FP16_TO_FP32(mp[j][t0 + i]) : 0.0f;
-                        sc[i] = mv == -INFINITY ? -INFINITY : sc[i]*scale + mv;
+                    for (int64_t i = 0; i < tn; ++i) {
+                        sc[i] = mv[i] == -INFINITY ? -INFINITY : sc[i]*scale + mv[i];
                         mx = std::max(mx, sc[i]);
                     }
 
@@ -9136,19 +9224,26 @@ static void ggml_compute_forward_flash_attn_ext_f16_group_chunk(
 
                     // sc becomes P = exp(sc - Mnew), masked entries give 0
                     const float sum = (float) ggml_vec_soft_max_f32((int) tn, sc, sc, Mnew);
-                    for (i = 0; i < tn; ++i) {
-                        live[i] |= sc[i] > 0.0f;
+                    for (int64_t i = 0; i < tn; ++i) {
+                        live[i] |= mv[i] != -INFINITY;
                     }
+                    any_live = true;
 
                     Sh[j] = Sh[j]*ms + sum;
                     Mh[j] = Mnew;
                 }
 
-                for (int64_t j0 = 0; j0 < gn; j0 += 8) {
-                    const int nb = (int) std::min<int64_t>(8, gn - j0);
-                    fa_grp_pv_dispatch(nb, DV, tn, Vf, Sc + j0*T, T, acc + j0*DV, live);
+                if (any_live) {
+                    for (int64_t j0 = 0; j0 < gn; j0 += 8) {
+                        const int nb = (int) std::min<int64_t>(8, gn - j0);
+                        FA_GRP_DISPATCH(fa_grp_pv_f16, nb, DV, tn, Vt, Sc + j0*T, T, acc + j0*DV, live);
+                    }
                 }
 #else
+                for (int64_t i = 0; i < tn; ++i) {
+                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) ((const char *) k->data + (t0 + i)*nbk1 + ik2*nbk2 + ik3*nbk3), Kf + i*DK, DK);
+                    ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) ((const char *) v->data + (t0 + i)*nbv1 + iv2*nbv2 + iv3*nbv3), Vf + i*DV, DV);
+                }
 
                 for (int64_t j = 0; j < gn; ++j) {
                     float * sc = Sc + j*T;
@@ -9221,6 +9316,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_group_chunk(
         }
     }
 }
+
+#ifdef GGML_FA_GRP_SIMD
+#undef FA_GRP_LOAD_F16
+#undef FA_GRP_DISPATCH
+#endif
 
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
