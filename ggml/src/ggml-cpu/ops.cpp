@@ -9031,13 +9031,8 @@ static void fa_grp_pv_dispatch(int nb, int64_t DV, int64_t tn, const float * V, 
 }
 #endif
 
-// GQA-grouped split-KV decode for F16 K/V.
-// For one thread's KV range [ic_start, ic_end), each (stream, KV head) pair loads a tile of
-// GGML_FA_GRP_T K and V rows once (converted to F32) and uses it for all G = n_q_heads/n_kv_heads
-// query heads, instead of every query head re-reading and re-converting the same rows.
-// Writes per-row partials (M, S, VKQ) in the same layout as the split path of one_chunk.
-// Requirements (checked by the caller): neq1 == 1, F16 K and V, G <= GGML_FA_GRP_GMAX,
-// no kv_rows, no bias, max_bias == 0, logit_softcap == 0.
+// Convert each F16 tile once per KV head and reuse it across the query group.
+// Write the same per-row partials as one_chunk for the split-KV reduction.
 static void ggml_compute_forward_flash_attn_ext_f16_group_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
